@@ -1,11 +1,10 @@
 # ============================================================
 # app.py — CineMatch Streamlit UI
-# Upgraded from ui3.py with:
-#   - Semantic vs TF-IDF engine toggle
-#   - Radar chart per recommendation (score breakdown)
-#   - MMR diversity toggle
-#   - Constraint filters (rating, language, runtime)
-#   - Bayesian rating display
+# Search is now SEMANTIC / INTENT-based:
+#   - "sad love story"           → Titanic, The Notebook …
+#   - "mind bending sci-fi"      → Inception, Interstellar …
+#   - "funny heist with friends" → Ocean's Eleven, The Italian Job …
+# Recommendations fire automatically when you pick a result.
 # ============================================================
 
 import streamlit as st
@@ -18,8 +17,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from src.recommender import CineMatchRecommender
-from src.utils import validate_weights
+from src.recommender      import CineMatchRecommender
+from src.semantic_search  import SemanticSearcher
+from src.utils            import validate_weights
 
 # ============================================================
 # PAGE CONFIG
@@ -31,7 +31,7 @@ st.set_page_config(
 )
 
 # ============================================================
-# CUSTOM CSS — Netflix dark theme (preserved + extended)
+# CSS
 # ============================================================
 st.markdown("""
 <style>
@@ -47,7 +47,6 @@ st.markdown("""
         margin-bottom: 0.5rem !important;
     }
     h3 { color: #e5e5e5 !important; font-weight: 600 !important; }
-    h4 { color: #ffffff !important; font-weight: 700 !important; margin-top: 2rem !important; }
 
     [data-testid="stSidebar"] {
         background: linear-gradient(180deg, #000000 0%, #1a0000 100%);
@@ -61,17 +60,36 @@ st.markdown("""
         color: #b3b3b3 !important;
     }
 
+    /* Suggestion / pick buttons */
     .stButton>button {
-        background: #e50914 !important; color: white !important;
-        border: none !important; padding: 14px 28px !important;
-        font-size: 1.1rem !important; font-weight: 700 !important;
-        border-radius: 4px !important; transition: all 0.3s ease !important;
-        text-transform: uppercase; letter-spacing: 1px;
+        background: #2d2d2d !important; color: #e5e5e5 !important;
+        border: 1px solid #404040 !important;
+        padding: 8px 14px !important; font-size: 0.88rem !important;
+        font-weight: 500 !important; border-radius: 4px !important;
+        transition: all 0.2s ease !important; text-transform: none !important;
+        letter-spacing: 0 !important; text-align: left !important;
+        white-space: normal !important; word-wrap: break-word !important;
     }
     .stButton>button:hover {
-        background: #f40612 !important; transform: scale(1.03) !important;
-        box-shadow: 0 8px 30px rgba(229, 9, 20, 0.5) !important;
+        background: #3d3d3d !important; border-color: #e50914 !important;
+        color: #ffffff !important; transform: none !important;
+        box-shadow: 0 2px 12px rgba(229,9,20,0.25) !important;
     }
+
+    /* Search input */
+    .stTextInput > label {
+        color: #ffffff !important; font-weight: 700 !important; font-size: 1rem !important;
+    }
+    .stTextInput > div > div > input {
+        background: #2d2d2d !important; color: #ffffff !important;
+        border: 1px solid #404040 !important; border-radius: 4px !important;
+        font-size: 1rem !important; padding: 12px 16px !important;
+    }
+    .stTextInput > div > div > input:focus {
+        border-color: #e50914 !important;
+        box-shadow: 0 0 0 2px rgba(229,9,20,0.25) !important;
+    }
+    .stTextInput > div > div > input::placeholder { color: #606060 !important; }
 
     .stSlider > label { color: #ffffff !important; font-weight: 700 !important; }
     .stSelectbox label { color: #ffffff !important; font-weight: 700 !important; }
@@ -118,6 +136,12 @@ st.markdown("""
         font-size: 11px; font-weight: 700; letter-spacing: 1px;
         border: 1px solid #6496ff; margin: 4px 0;
     }
+    .intent-badge {
+        display: inline-block; background: rgba(255,180,0,0.12);
+        color: #ffb400; padding: 4px 10px; border-radius: 3px;
+        font-size: 11px; font-weight: 700; letter-spacing: 1px;
+        border: 1px solid #ffb400; margin: 4px 0;
+    }
 
     .section-header {
         color: #ffffff; font-size: 1.6rem; font-weight: 800;
@@ -125,15 +149,12 @@ st.markdown("""
         letter-spacing: 2px; border-left: 5px solid #e50914;
         padding-left: 1rem;
     }
-
     .movie-overview {
-        color: #b3b3b3; font-size: 0.85rem; line-height: 1.5;
-        margin: 6px 0; display: -webkit-box;
-        -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+        color: #b3b3b3; font-size: 0.85rem; line-height: 1.5; margin: 6px 0;
+        display: -webkit-box; -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical; overflow: hidden;
     }
-    .movie-meta {
-        color: #808080; font-size: 0.8rem; margin: 4px 0;
-    }
+    .movie-meta { color: #808080; font-size: 0.8rem; margin: 4px 0; }
 
     .streamlit-expanderHeader {
         background: #2d2d2d !important; color: #ffffff !important;
@@ -147,7 +168,6 @@ st.markdown("""
         background: #1a1a1a !important; border: 1px solid #404040 !important;
         border-top: none !important; color: #b3b3b3 !important;
     }
-
     .stMarkdown { color: #e5e5e5 !important; }
     .stCheckbox label { color: #ffffff !important; font-weight: 600 !important; }
     .stRadio label { color: #b3b3b3 !important; }
@@ -156,17 +176,17 @@ st.markdown("""
 
 
 # ============================================================
-# TMDB POSTER FETCH
+# TMDB POSTER — cached 24 h (posters never change)
 # ============================================================
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=86400)
 def fetch_poster(movie_id: int) -> str:
     try:
-        response = requests.get(
+        r = requests.get(
             f"https://api.themoviedb.org/3/movie/{movie_id}"
             f"?api_key=8265bd1679663a7ea12ac168da84d2e8&language=en-US",
             timeout=5
         )
-        data = response.json()
+        data = r.json()
         if data.get('poster_path'):
             return "https://image.tmdb.org/t/p/w500/" + data['poster_path']
     except Exception:
@@ -175,76 +195,47 @@ def fetch_poster(movie_id: int) -> str:
 
 
 # ============================================================
-# RADAR CHART (using plotly — no extra install needed in streamlit)
+# RADAR CHART
 # ============================================================
 def render_radar_chart(scores: dict, title: str):
-    """Render a radar/spider chart for the 3-axis score breakdown."""
     try:
         import plotly.graph_objects as go
-
-        categories = ['Similarity', 'Popularity', 'Recency']
-        values = [
-            scores.get('similarity', 0),
-            scores.get('popularity', 0),
-            scores.get('recency', 0)
-        ]
-        # Close the loop
-        values_closed = values + [values[0]]
-        categories_closed = categories + [categories[0]]
-
-        fig = go.Figure()
-        fig.add_trace(go.Scatterpolar(
-            r=values_closed,
-            theta=categories_closed,
-            fill='toself',
-            fillcolor='rgba(229, 9, 20, 0.2)',
-            line=dict(color='#e50914', width=2),
-            name=title
+        cats = ['Similarity', 'Popularity', 'Recency']
+        vals = [scores.get('similarity', 0), scores.get('popularity', 0), scores.get('recency', 0)]
+        fig  = go.Figure(go.Scatterpolar(
+            r=vals + [vals[0]], theta=cats + [cats[0]],
+            fill='toself', fillcolor='rgba(229,9,20,0.2)',
+            line=dict(color='#e50914', width=2)
         ))
         fig.update_layout(
             polar=dict(
                 bgcolor='#1a1a1a',
-                radialaxis=dict(
-                    visible=True,
-                    range=[0, 1],
+                radialaxis=dict(visible=True, range=[0,1],
                     tickfont=dict(color='#808080', size=9),
-                    gridcolor='#333333',
-                    linecolor='#333333'
-                ),
-                angularaxis=dict(
-                    tickfont=dict(color='#ffffff', size=11),
-                    gridcolor='#333333',
-                    linecolor='#333333'
-                )
+                    gridcolor='#333', linecolor='#333'),
+                angularaxis=dict(tickfont=dict(color='#fff', size=11),
+                    gridcolor='#333', linecolor='#333')
             ),
-            paper_bgcolor='#1a1a1a',
-            plot_bgcolor='#1a1a1a',
-            showlegend=False,
-            margin=dict(l=30, r=30, t=20, b=20),
-            height=200
+            paper_bgcolor='#1a1a1a', plot_bgcolor='#1a1a1a',
+            showlegend=False, margin=dict(l=30,r=30,t=20,b=20), height=200
         )
         st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})
     except ImportError:
-        # Plotly not available — show text fallback
-        st.markdown(f"**Similarity:** {scores.get('similarity', 0):.0%}")
-        st.markdown(f"**Popularity:** {scores.get('popularity', 0):.0%}")
-        st.markdown(f"**Recency:** {scores.get('recency', 0):.0%}")
+        for k in ('similarity','popularity','recency'):
+            st.markdown(f"**{k.title()}:** {scores.get(k,0):.0%}")
 
 
 # ============================================================
-# LOAD DATA
+# LOAD RECOMMENDER  — cached at process level (shared across tabs)
 # ============================================================
 @st.cache_resource(show_spinner=True)
 def load_recommender(sim_mode: str = 'semantic'):
-    """Load the preprocessed movie data and similarity matrix."""
-
-    MODELS_DIR = "models"
+    MODELS_DIR        = "models"
     MOVIE_DICT_PATH   = os.path.join(MODELS_DIR, "movie_dict.pkl")
     SEMANTIC_SIM_PATH = os.path.join(MODELS_DIR, "embedding_similarity.pkl")
     TFIDF_SIM_PATH    = os.path.join(MODELS_DIR, "count_similarity.pkl")
     LEGACY_SIM_PATH   = os.path.join(MODELS_DIR, "similarity.pkl")
 
-    # Load movie dataframe
     if not os.path.exists(MOVIE_DICT_PATH):
         st.error("movie_dict.pkl not found. Run: `python build_model.py` first.")
         st.stop()
@@ -253,7 +244,6 @@ def load_recommender(sim_mode: str = 'semantic'):
         raw = pickle.load(f)
     movies = pd.DataFrame(raw) if isinstance(raw, dict) else raw
 
-    # Load similarity matrix
     mode_used = sim_mode
     if sim_mode == 'semantic' and os.path.exists(SEMANTIC_SIM_PATH):
         with open(SEMANTIC_SIM_PATH, 'rb') as f:
@@ -272,8 +262,17 @@ def load_recommender(sim_mode: str = 'semantic'):
         st.error("No similarity matrix found. Run: `python build_model.py` first.")
         st.stop()
 
-    recommender = CineMatchRecommender(movies, sim_matrix)
-    return recommender, mode_used, movies
+    rec = CineMatchRecommender(movies, sim_matrix)
+    return rec, mode_used, movies
+
+
+# ============================================================
+# LOAD SEMANTIC SEARCHER — separate cache (holds the ST model)
+# ============================================================
+@st.cache_resource(show_spinner=False)
+def load_searcher(movies_df):
+    path = os.path.join("models", "embedding_similarity.pkl")
+    return SemanticSearcher(movies_df, path)
 
 
 # ============================================================
@@ -283,310 +282,309 @@ with st.sidebar:
     st.markdown('<h1>CINEMATCH</h1>', unsafe_allow_html=True)
     st.markdown(
         '<p style="color:#808080;font-size:0.85rem;margin-top:-10px;">'
-        'Semantic Movie Intelligence</p>',
-        unsafe_allow_html=True
+        'Semantic Movie Intelligence</p>', unsafe_allow_html=True
     )
-
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # --- Engine toggle ---
     st.markdown("### 🧠 SIMILARITY ENGINE")
-    engine_mode = st.radio(
-        "Engine",
-        ["Semantic (AI)", "Keyword (TF-IDF)"],
-        label_visibility="collapsed"
-    )
+    engine_mode = st.radio("Engine", ["Semantic (AI)", "Keyword (TF-IDF)"],
+                           label_visibility="collapsed")
     sim_mode = 'semantic' if engine_mode == "Semantic (AI)" else 'tfidf'
-
     if sim_mode == 'semantic':
-        st.markdown(
-            '<span class="semantic-badge">▲ SEMANTIC — Understands meaning</span>',
-            unsafe_allow_html=True
-        )
+        st.markdown('<span class="semantic-badge">▲ SEMANTIC — Understands meaning</span>',
+                    unsafe_allow_html=True)
     else:
-        st.markdown(
-            '<span class="tfidf-badge">▲ KEYWORD — Word overlap matching</span>',
-            unsafe_allow_html=True
-        )
+        st.markdown('<span class="tfidf-badge">▲ KEYWORD — Word overlap matching</span>',
+                    unsafe_allow_html=True)
 
     st.markdown("<br>", unsafe_allow_html=True)
-
-    # --- Diversity toggle ---
     st.markdown("### 🎲 DIVERSITY")
-    use_mmr = st.checkbox("Enable MMR Diversity", value=True)
+    use_mmr    = st.checkbox("Enable MMR Diversity", value=True)
+    mmr_lambda = 1.0
     if use_mmr:
-        mmr_lambda = st.slider(
-            "Diversity Level",
-            min_value=0.3, max_value=1.0, value=0.7, step=0.05,
-            help="Lower = more diverse results, Higher = more relevant results"
-        )
+        mmr_lambda = st.slider("Diversity Level", 0.3, 1.0, 0.7, 0.05,
+            help="Lower = more diverse, Higher = more relevant")
         st.caption("Lower values increase result variety")
-    else:
-        mmr_lambda = 1.0
 
     st.markdown("<br>", unsafe_allow_html=True)
-
-    # --- Filters ---
     st.markdown("### 🔽 FILTERS")
     use_filters = st.checkbox("Apply Filters", value=False)
-
-    filters = {}
+    filters = None
     if use_filters:
-        min_rating = st.slider("Min Rating", 0.0, 10.0, 6.0, 0.5)
-        filters['min_rating'] = min_rating
-
-        lang_filter = st.selectbox(
-            "Language",
-            ["Any", "en", "fr", "es", "de", "ja", "ko", "hi", "it"]
-        )
-        if lang_filter != "Any":
-            filters['language'] = lang_filter
-
-        runtime_filter = st.checkbox("Limit Runtime")
-        if runtime_filter:
-            max_rt = st.slider("Max Runtime (min)", 60, 240, 150, 10)
-            filters['max_runtime'] = max_rt
-    else:
-        filters = None
+        filters = {}
+        filters['min_rating'] = st.slider("Min Rating", 0.0, 10.0, 6.0, 0.5)
+        lang = st.selectbox("Language", ["Any","en","fr","es","de","ja","ko","hi","it"])
+        if lang != "Any":
+            filters['language'] = lang
+        if st.checkbox("Limit Runtime"):
+            filters['max_runtime'] = st.slider("Max Runtime (min)", 60, 240, 150, 10)
 
     st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown("### ⚙️ WEIGHTS")
+    sim_w = st.slider("🎯 Similarity", 0.0, 1.0, 0.7, 0.05)
+    pop_w = st.slider("📈 Quality",    0.0, 1.0, 0.2, 0.05)
+    rec_w = st.slider("🗓️ Recency",    0.0, 1.0, 0.1, 0.05)
+    _t = sim_w + pop_w + rec_w
+    sim_w_n, pop_w_n, rec_w_n = (sim_w/_t, pop_w/_t, rec_w/_t) if _t > 0 else (0.7, 0.2, 0.1)
+    st.caption(f"Sim {sim_w_n:.0%} · Quality {pop_w_n:.0%} · Recency {rec_w_n:.0%}")
 
-    # --- Stats (populated after data loads) ---
+    st.markdown("<br>", unsafe_allow_html=True)
     st.markdown("### 📊 STATS")
-    stats_placeholder = st.empty()
+    stats_ph = st.empty()
 
 
 # ============================================================
-# LOAD RECOMMENDER (mode-aware)
+# LOAD MODELS
 # ============================================================
 recommender, mode_used, movies = load_recommender(sim_mode)
+searcher = load_searcher(movies)
 
-# Update sidebar stats
-with stats_placeholder:
-    col_m1, col_m2 = st.columns(2)
-    with col_m1:
-        st.metric("Movies", f"{len(movies):,}")
-    with col_m2:
-        st.metric("Engine", "AI" if 'semantic' in mode_used else "KW")
+with stats_ph:
+    c1, c2 = st.columns(2)
+    c1.metric("Movies", f"{len(movies):,}")
+    c2.metric("Engine", "AI" if 'semantic' in mode_used else "KW")
 
 
 # ============================================================
-# MAIN — HERO SECTION
+# SESSION STATE
+# ============================================================
+for key, default in [
+    ('selected_movie', None),
+    ('show_recs',      False),
+    ('last_query',     ''),
+]:
+    if key not in st.session_state:
+        st.session_state[key] = default
+
+
+# ============================================================
+# HERO
 # ============================================================
 st.markdown('<h1>Discover Movies</h1>', unsafe_allow_html=True)
 st.markdown(
     '<p style="color:#b3b3b3;font-size:1.1rem;margin-top:0;">'
-    'Powered by semantic AI — finds movies by meaning, not just keywords</p>',
+    'Describe what you want to watch — a feeling, a theme, a mood, or a title.</p>',
     unsafe_allow_html=True
 )
-
-if 'semantic' in mode_used:
+if searcher.available:
     st.markdown(
-        '<span class="semantic-badge">🧠 SEMANTIC ENGINE ACTIVE — all-MiniLM-L6-v2</span>',
+        '<span class="intent-badge">'
+        '🔎 INTENT SEARCH ACTIVE — try "emotional war drama" or '
+        '"funny heist with a twist"'
+        '</span>',
         unsafe_allow_html=True
     )
+elif 'semantic' in mode_used:
+    st.markdown('<span class="semantic-badge">🧠 SEMANTIC ENGINE ACTIVE</span>',
+                unsafe_allow_html=True)
 else:
-    st.markdown(
-        '<span class="tfidf-badge">📝 KEYWORD ENGINE ACTIVE — TF-IDF</span>',
-        unsafe_allow_html=True
-    )
+    st.markdown('<span class="tfidf-badge">📝 KEYWORD ENGINE ACTIVE</span>',
+                unsafe_allow_html=True)
 
 st.markdown("<br>", unsafe_allow_html=True)
 
-# ============================================================
-# MOVIE SELECTION
-# ============================================================
-all_titles = sorted(movies['title'].dropna().unique().tolist())
 
-selected_movie = st.selectbox(
-    "🎬 Select a Movie",
-    all_titles,
-    help="Pick a movie you enjoy — we'll find semantically similar ones"
+# ============================================================
+# SEARCH BOX
+# ============================================================
+search_query = st.text_input(
+    "🎬 What do you want to watch?",
+    placeholder=(
+        "Type a title, mood, or description… "
+        "'mind bending thriller', 'space adventure with aliens', 'Avatar'"
+    ),
+    help="Semantic intent search — describe what you feel like watching"
 )
 
-# Show selected movie info
-if selected_movie:
-    query_row = movies[movies['title'] == selected_movie]
-    if not query_row.empty:
-        r = query_row.iloc[0]
-        info_cols = st.columns([1, 4])
-        with info_cols[0]:
-            movie_id = int(r.get('movie_id', 0))
-            poster = fetch_poster(movie_id)
-            st.image(poster, width=120)
-        with info_cols[1]:
-            genres = r.get('genres_list', [])
-            if isinstance(genres, list):
-                genre_str = " · ".join(genres[:4])
-            else:
-                genre_str = ""
-            st.markdown(
-                f'<p style="color:#ffffff;font-size:1.3rem;font-weight:700;margin:0;">'
-                f'{selected_movie}</p>',
-                unsafe_allow_html=True
-            )
-            st.markdown(f'<p class="movie-meta">{genre_str}</p>', unsafe_allow_html=True)
-            overview = r.get('overview', '')
-            if isinstance(overview, str) and overview.strip():
-                st.markdown(
-                    f'<p class="movie-overview">{overview[:250]}...</p>',
-                    unsafe_allow_html=True
-                )
-            yr = r.get('release_year', '')
-            rating = r.get('vote_average', '')
-            bscore = r.get('bayesian_score', '')
-            meta_parts = []
-            if yr:
-                meta_parts.append(f"📅 {int(yr)}")
-            if rating:
-                meta_parts.append(f"⭐ {float(rating):.1f}/10")
-            if bscore:
-                meta_parts.append(f"🏆 Bayesian: {float(bscore):.2f}")
-            st.markdown(
-                f'<p class="movie-meta">{" &nbsp;|&nbsp; ".join(meta_parts)}</p>',
-                unsafe_allow_html=True
-            )
+# Reset confirmed selection whenever the query changes
+if search_query != st.session_state.last_query:
+    st.session_state.last_query     = search_query
+    st.session_state.selected_movie = None
+    st.session_state.show_recs      = False
 
-st.markdown("<br>", unsafe_allow_html=True)
 
 # ============================================================
-# WEIGHT CONTROLS
+# LIVE SEARCH RESULTS
+# Runs on every keystroke (fast — just a matrix dot product)
 # ============================================================
-st.markdown('<div class="section-header">CUSTOMIZE YOUR EXPERIENCE</div>', unsafe_allow_html=True)
+if search_query.strip() and st.session_state.selected_movie is None:
 
-col_a, col_b, col_c = st.columns(3)
+    if searcher.available:
+        # ----- Intent / semantic search -----
+        results      = searcher.search(search_query.strip(), top_n=8)
+        result_label = "🔎 Intent matches — click any to get recommendations instantly"
+    else:
+        # ----- Title substring fallback -----
+        q   = search_query.strip().lower()
+        all_t = movies['title'].dropna().tolist()
+        sw  = [t for t in all_t if t.lower().startswith(q)]
+        ct  = [t for t in all_t if q in t.lower() and not t.lower().startswith(q)]
+        matched = (sw + ct)[:8]
+        results = []
+        for title in matched:
+            row = movies[movies['title'] == title].iloc[0]
+            results.append({
+                'title'   : title,
+                'movie_id': int(row['movie_id']),
+                'score'   : 1.0,
+                'overview': row.get('overview', ''),
+                'year'    : int(row.get('release_year', 0)),
+                'genres'  : row.get('genres_list', []),
+            })
+        result_label = "🔍 Title matches — click any to get recommendations instantly"
 
-with col_a:
-    sim_w = st.slider("🎯 CONTENT SIMILARITY", 0.0, 1.0, 0.7, 0.05)
-    st.caption("How closely themes/story/people match")
+    if results:
+        st.markdown(
+            f'<p style="color:#808080;font-size:0.82rem;margin:8px 0 12px 0;">'
+            f'{result_label}</p>',
+            unsafe_allow_html=True
+        )
 
-with col_b:
-    pop_w = st.slider("📈 QUALITY & POPULARITY", 0.0, 1.0, 0.2, 0.05)
-    st.caption("Bayesian-weighted quality score (not just hype)")
+        # Two-column card grid
+        for i in range(0, len(results), 2):
+            pair     = results[i:i+2]
+            grid     = st.columns(2)
+            for col, res in zip(grid, pair):
+                with col:
+                    inner = st.columns([1, 3])
+                    with inner[0]:
+                        st.image(fetch_poster(res['movie_id']), width=62)
+                    with inner[1]:
+                        g_str = " · ".join(res['genres'][:3]) if res['genres'] else ""
+                        snip  = res['overview'][:85] + "…" if res['overview'] else ""
+                        st.markdown(
+                            f'<p style="color:#fff;font-weight:700;font-size:0.92rem;margin:0 0 2px 0;">'
+                            f'{res["title"]}</p>'
+                            f'<p style="color:#808080;font-size:0.75rem;margin:0 0 2px 0;">'
+                            f'{res["year"]}{"  ·  " + g_str if g_str else ""}</p>'
+                            f'<p style="color:#606060;font-size:0.75rem;margin:0;">{snip}</p>',
+                            unsafe_allow_html=True
+                        )
+                    # One click → selection confirmed + recs fire
+                    if st.button(
+                        f'✦  Recommend similar to  "{res["title"]}"',
+                        key=f"pick_{res['movie_id']}_{i}",
+                        use_container_width=True
+                    ):
+                        st.session_state.selected_movie = res['title']
+                        st.session_state.show_recs      = True
+                        st.rerun()
+    else:
+        st.warning("No matches found. Try a different description or mood.")
 
-with col_c:
-    rec_w = st.slider("🗓️ RELEASE RECENCY", 0.0, 1.0, 0.1, 0.05)
-    st.caption("Preference for newer releases")
-
-# Auto-normalize and display
-total = sim_w + pop_w + rec_w
-if total > 0:
-    sim_w_n = sim_w / total
-    pop_w_n = pop_w / total
-    rec_w_n = rec_w / total
-else:
-    sim_w_n, pop_w_n, rec_w_n = 0.7, 0.2, 0.1
-
-st.info(
-    f"**Active Weights →** "
-    f"Similarity: {sim_w_n:.0%} | "
-    f"Quality: {pop_w_n:.0%} | "
-    f"Recency: {rec_w_n:.0%}"
-    + (f" &nbsp;|&nbsp; 🎲 MMR diversity ON (λ={mmr_lambda:.2f})" if use_mmr else "")
-)
-
-st.markdown("<br>", unsafe_allow_html=True)
 
 # ============================================================
-# RECOMMEND BUTTON
+# SELECTED MOVIE CARD  +  AUTO RECOMMENDATIONS
 # ============================================================
-if st.button("🔍 DISCOVER RECOMMENDATIONS", type="primary", use_container_width=True):
-    with st.spinner("Analyzing semantic meaning and finding best matches..."):
-        try:
-            recs, query_info = recommender.recommend(
-                movie_title=selected_movie,
-                similarity_weight=sim_w_n,
-                popularity_weight=pop_w_n,
-                recency_weight=rec_w_n,
-                top_n=5,
-                use_mmr=use_mmr,
-                mmr_lambda=mmr_lambda if use_mmr else 1.0,
-                candidate_pool=40,
-                filters=filters
-            )
-        except ValueError as e:
-            st.error(str(e))
-            st.stop()
+if st.session_state.selected_movie:
+    sel = st.session_state.selected_movie
 
-    if recs:
+    # ---- Selected movie info ----
+    qrow = movies[movies['title'] == sel]
+    if not qrow.empty:
+        r = qrow.iloc[0]
         st.markdown("<br>", unsafe_allow_html=True)
-        st.markdown('<div class="section-header">TOP PICKS FOR YOU</div>', unsafe_allow_html=True)
-
-        if use_mmr:
+        st.markdown(
+            f'<p style="color:#50c878;font-size:0.88rem;margin:0 0 10px 0;">'
+            f'✅ Recommendations for  <strong>{sel}</strong></p>',
+            unsafe_allow_html=True
+        )
+        ic = st.columns([1, 5])
+        with ic[0]:
+            st.image(fetch_poster(int(r.get('movie_id', 0))), width=110)
+        with ic[1]:
+            genres    = r.get('genres_list', [])
+            genre_str = " · ".join(genres[:4]) if isinstance(genres, list) else ""
             st.markdown(
-                '<p style="color:#808080;font-size:0.85rem;">'
-                '🎲 Results diversity-optimized with MMR — '
-                'similar movies won\'t cluster together</p>',
+                f'<p style="color:#fff;font-size:1.25rem;font-weight:700;margin:0;">'
+                f'{sel}</p>'
+                f'<p class="movie-meta">{genre_str}</p>',
                 unsafe_allow_html=True
             )
+            ov = r.get('overview', '')
+            if isinstance(ov, str) and ov.strip():
+                st.markdown(f'<p class="movie-overview">{ov[:250]}…</p>',
+                            unsafe_allow_html=True)
+            mp = []
+            if r.get('release_year'): mp.append(f"📅 {int(r['release_year'])}")
+            if r.get('vote_average'): mp.append(f"⭐ {float(r['vote_average']):.1f}/10")
+            if r.get('bayesian_score'): mp.append(f"🏆 Bayesian: {float(r['bayesian_score']):.2f}")
+            if mp:
+                st.markdown(f'<p class="movie-meta">{" &nbsp;|&nbsp; ".join(mp)}</p>',
+                            unsafe_allow_html=True)
 
-        cols = st.columns(5)
+    # ---- Auto recommendations ----
+    if st.session_state.show_recs:
+        st.markdown("<br>", unsafe_allow_html=True)
+        with st.spinner("Finding the best matches…"):
+            try:
+                recs, _ = recommender.recommend(
+                    movie_title       = sel,
+                    similarity_weight = sim_w_n,
+                    popularity_weight = pop_w_n,
+                    recency_weight    = rec_w_n,
+                    top_n             = 5,
+                    use_mmr           = use_mmr,
+                    mmr_lambda        = mmr_lambda,
+                    candidate_pool    = 40,
+                    filters           = filters
+                )
+            except ValueError as e:
+                st.error(str(e))
+                st.stop()
 
-        for i, rec in enumerate(recs):
-            with cols[i]:
-                # Poster
-                poster_url = fetch_poster(rec['movie_id'])
-                st.image(poster_url, use_container_width=True)
-
-                # Title
+        if recs:
+            st.markdown(
+                '<div class="section-header">TOP PICKS FOR YOU</div>',
+                unsafe_allow_html=True
+            )
+            if use_mmr:
                 st.markdown(
-                    f'<p style="color:#ffffff;font-weight:700;font-size:1rem;'
-                    f'margin:8px 0 4px 0;">{rec["title"]}</p>',
+                    '<p style="color:#808080;font-size:0.85rem;">'
+                    '🎲 Diversity-optimised with MMR</p>',
                     unsafe_allow_html=True
                 )
-
-                # Match badge
-                final_score = rec['scores']['final']
-                st.markdown(
-                    f'<div class="match-badge">{final_score:.0%} MATCH</div>',
-                    unsafe_allow_html=True
-                )
-
-                # Meta
-                year = rec.get('year', '')
-                rating = rec.get('rating', '')
-                if year or rating:
-                    meta = f"{year}" + (f" · ⭐{rating}" if rating else "")
-                    st.markdown(f'<p class="movie-meta">{meta}</p>', unsafe_allow_html=True)
-
-                # Overview snippet
-                overview = rec.get('overview', '')
-                if isinstance(overview, str) and overview.strip():
+            cols = st.columns(5)
+            for i, rec in enumerate(recs):
+                with cols[i]:
+                    st.image(fetch_poster(rec['movie_id']), use_container_width=True)
                     st.markdown(
-                        f'<p class="movie-overview">{overview[:120]}...</p>',
+                        f'<p style="color:#fff;font-weight:700;font-size:1rem;'
+                        f'margin:8px 0 4px 0;">{rec["title"]}</p>',
                         unsafe_allow_html=True
                     )
-
-                # Expander: radar chart + full breakdown
-                with st.expander("📊 SCORE ANALYSIS"):
-                    render_radar_chart(rec['scores'], rec['title'])
-
                     st.markdown(
-                        f"**Similarity:** `{rec['scores']['similarity']:.3f}` — "
-                        f"thematic/narrative closeness"
+                        f'<div class="match-badge">{rec["scores"]["final"]:.0%} MATCH</div>',
+                        unsafe_allow_html=True
                     )
-                    st.markdown(
-                        f"**Quality:** `{rec['scores']['popularity']:.3f}` — "
-                        f"Bayesian-weighted rating"
-                    )
-                    st.markdown(
-                        f"**Recency:** `{rec['scores']['recency']:.3f}` — "
-                        f"release year score"
-                    )
-                    st.markdown(
-                        f"**Final Score:** `{rec['scores']['final']:.3f}`"
-                    )
+                    yr  = rec.get('year', '')
+                    rat = rec.get('rating', '')
+                    if yr or rat:
+                        st.markdown(
+                            f'<p class="movie-meta">{yr}'
+                            f'{"  ·  ⭐" + str(rat) if rat else ""}</p>',
+                            unsafe_allow_html=True
+                        )
+                    ov2 = rec.get('overview', '')
+                    if isinstance(ov2, str) and ov2.strip():
+                        st.markdown(
+                            f'<p class="movie-overview">{ov2[:120]}…</p>',
+                            unsafe_allow_html=True
+                        )
+                    with st.expander("📊 Score Analysis"):
+                        render_radar_chart(rec['scores'], rec['title'])
+                        s = rec['scores']
+                        st.markdown(f"**Similarity:** `{s['similarity']:.3f}`")
+                        st.markdown(f"**Quality:**    `{s['popularity']:.3f}`")
+                        st.markdown(f"**Recency:**    `{s['recency']:.3f}`")
+                        st.markdown(f"**Final:**      `{s['final']:.3f}`")
+                        if rec.get('director'):
+                            st.markdown(f"🎬 **Director:** {', '.join(rec['director'])}")
+                        if rec.get('cast'):
+                            st.markdown(f"🎭 **Cast:** {', '.join(rec['cast'][:3])}")
+        else:
+            st.warning("No recommendations found. Try adjusting filters.")
 
-                    directors = rec.get('director', [])
-                    if directors:
-                        st.markdown(f"🎬 **Director:** {', '.join(directors)}")
-
-                    cast = rec.get('cast', [])
-                    if cast:
-                        st.markdown(f"🎭 **Cast:** {', '.join(cast[:3])}")
-
-    else:
-        st.warning("No recommendations found. Try adjusting filters or selecting a different movie.")
 
 # ============================================================
 # FOOTER
@@ -595,7 +593,7 @@ st.markdown("<br><br>", unsafe_allow_html=True)
 st.markdown("---")
 st.markdown(
     '<p style="text-align:center;color:#808080;font-size:0.85rem;">'
-    'Powered by TMDB API · Semantic AI (all-MiniLM-L6-v2) · '
+    'Powered by TMDB API · Intent Search (all-MiniLM-L6-v2) · '
     'Bayesian Rating · MMR Diversity · CineMatch 2024</p>',
     unsafe_allow_html=True
 )
